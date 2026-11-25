@@ -182,15 +182,15 @@ where
         Ok(profile_duration)
     }
 
-    fn get_measurement(&mut self) -> nb::Result<Vec<Input>, Self::Error> {
+    fn get_measurement(&mut self, outputs: &mut [Input]) -> nb::Result<usize, Self::Error> {
         match self.measurement_available_after {
             None => panic!("must call start_measurement before get_measurement"),
             Some(instant) if instant > Instant::now() => Err(nb::Error::WouldBlock),
             _ => {
                 let (data, _state) = self.bme680.get_sensor_data(&mut self.delay)?;
                 self.last_measured_temp_celsius = data.temperature_celsius();
-                let mut bsec_inputs = Vec::with_capacity(6);
-                bsec_inputs.extend(&[
+                let mut n = 0;
+                for input in [
                     Input {
                         sensor: InputKind::Temperature,
                         signal: data.temperature_celsius(),
@@ -211,14 +211,18 @@ where
                         sensor: InputKind::HeatSource,
                         signal: self.temp_offset_celsius,
                     },
-                ]);
+                ] {
+                    outputs[n] = input;
+                    n += 1;
+                }
                 if let Some(status) = self.disable_baseline_tracker {
-                    bsec_inputs.push(Input {
+                    outputs[n] = Input {
                         sensor: InputKind::DisableBaselineTracker,
                         signal: status,
-                    });
+                    };
+                    n += 1;
                 }
-                Ok(bsec_inputs)
+                Ok(n)
             }
         }
     }

@@ -29,6 +29,8 @@ permissive license.
 ## Features
 
 * Safe Rust API bindings to the *Bosch BSEC* library.
+* `no_std` compatible and allocation-free (disable default features; no global
+  allocator required).
 * Implementation to use it with the
   [BME680](https://www.bosch-sensortec.com/products/environmental-sensors/gas-sensors/bme680/)
   sensor.
@@ -49,7 +51,7 @@ permissive license.
 ## Usage example
 
 ```rust
-use bsec::{Bsec, Input, InputKind, OutputKind, clock::Clock, SampleRate, SubscriptionRequest};
+use bsec::{Bsec, Input, InputKind, MAX_VIRTUAL_SENSORS, Output, OutputKind, RequiredInput, SubscriptionScratch, clock::Clock, SampleRate, SubscriptionRequest};
 use nb::block;
 use std::time::Duration;
 
@@ -58,12 +60,21 @@ use std::time::Duration;
 let mut bsec: Bsec<_, TimePassed, _> = Bsec::init(sensor, &clock)?;
 
 // Configure the outputs you want to subscribe to.
-bsec.update_subscription(&[
-    SubscriptionRequest {
-        sample_rate: SampleRate::Lp,
-        sensor: OutputKind::Iaq,
-    },
-])?;
+let mut scratch = [SubscriptionScratch::default(); 1];
+let mut required = [RequiredInput::default(); 8];
+bsec.update_subscription(
+    &[
+        SubscriptionRequest {
+            sample_rate: SampleRate::Lp,
+            sensor: OutputKind::Iaq,
+        },
+    ],
+    &mut scratch,
+    &mut required,
+)?;
+
+// Buffer the BSEC outputs are written into on each step.
+let mut output_buf = [Output::default(); MAX_VIRTUAL_SENSORS];
 
 // We need to feed BSEC regularly with new measurements.
 loop {
@@ -76,8 +87,8 @@ loop {
     # clock.advance_by(wait_duration);
 
     // Process the measurement when ready and print the BSEC outputs.
-    let outputs = block!(bsec.process_last_measurement())?;
-    for output in &outputs {
+    let outputs = block!(bsec.process_last_measurement(&mut output_buf))?;
+    for output in outputs {
         println!("{:?}: {}", output.sensor, output.signal);
     }
 }

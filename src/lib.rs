@@ -85,7 +85,7 @@
 //! not actually correspond to any physical sensor).
 //!
 //! ```
-//! use bsec::{Bsec, Input, InputKind, OutputKind, clock::Clock, SampleRate, SubscriptionRequest};
+//! use bsec::{Bsec, Input, InputKind, MAX_VIRTUAL_SENSORS, Output, OutputKind, RequiredInput, SubscriptionScratch, clock::Clock, SampleRate, SubscriptionRequest};
 //! use nb::block;
 //! use std::time::Duration;
 //! #
@@ -101,7 +101,7 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! #
 //! # let clock = TimePassed::default();
-//! # let sensor = bsec::bme::test_support::FakeBmeSensor::new(Ok(vec![
+//! # let sensor = bsec::bme::test_support::FakeBmeSensor::new(Ok(&[
 //! #    Input {
 //! #         sensor: InputKind::Temperature,
 //! #         signal: 22.,
@@ -125,12 +125,21 @@
 //! let mut bsec: Bsec<_, TimePassed, _> = Bsec::init(sensor, &clock)?;
 //!
 //! // Configure the outputs you want to subscribe to.
-//! bsec.update_subscription(&[
-//!     SubscriptionRequest {
-//!         sample_rate: SampleRate::Lp,
-//!         sensor: OutputKind::Iaq,
-//!     },
-//! ])?;
+//! let mut scratch = [SubscriptionScratch::default(); 1];
+//! let mut required = [RequiredInput::default(); 8];
+//! bsec.update_subscription(
+//!     &[
+//!         SubscriptionRequest {
+//!             sample_rate: SampleRate::Lp,
+//!             sensor: OutputKind::Iaq,
+//!         },
+//!     ],
+//!     &mut scratch,
+//!     &mut required,
+//! )?;
+//!
+//! // Buffer the BSEC outputs are written into on each step.
+//! let mut output_buf = [Output::default(); MAX_VIRTUAL_SENSORS];
 //!
 //! // We need to feed BSEC regularly with new measurements.
 //! loop {
@@ -143,17 +152,16 @@
 //!     # clock.advance_by(wait_duration);
 //!
 //!     // Process the measurement when ready and print the BSEC outputs.
-//!     let outputs = block!(bsec.process_last_measurement())?;
-//!     for output in &outputs {
+//!     let outputs = block!(bsec.process_last_measurement(&mut output_buf))?;
+//!     for output in outputs {
 //!         println!("{:?}: {}", output.sensor, output.signal);
 //!     }
 //! #
-//! #   let signals: std::collections::HashMap<bsec::OutputKind, &bsec::Output> =
-//! #       outputs.iter().map(|s| (s.sensor, s)).collect();
-//! #   assert!(
-//! #       (signals.get(&bsec::OutputKind::Iaq).unwrap().signal - 50.).abs()
-//! #           < f64::EPSILON
-//! #   );
+//! #   let iaq = outputs
+//! #       .iter()
+//! #       .find(|o| o.sensor == bsec::OutputKind::Iaq)
+//! #       .unwrap();
+//! #   assert!((iaq.signal - 50.).abs() < f64::EPSILON);
 //! #   return Ok(())
 //! }
 //! # }
@@ -161,9 +169,19 @@
 //!
 //! ## Features
 //!
+//! * **std** (enabled by default): Enables functionality relying on the Rust
+//!   standard library, in particular the [`clock::TimePassed`] clock based on
+//!   [`std::time::Instant`]. Disable default features
+//!   (`default-features = false`) to build the crate as `no_std`. The crate is
+//!   allocation-free and does not require a global allocator either way; all
+//!   buffers are provided by the caller or live on the stack.
 //! * **use-bme680**: Enables the [`bme680`] module providing a [`BmeSensor`]
-//!   implementation for the BME680 sensor to use it with *bsec*.
+//!   implementation for the BME680 sensor to use it with *bsec*. Implies the
+//!   **std** feature.
 //! * **test-support**: Provides additional classes for unit testing.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
 
 use crate::bme::{BmeSensor, BmeSettingsHandle};
 use crate::clock::Clock;
@@ -177,13 +195,13 @@ use libalgobsec_sys::{
     BSEC_MAX_PHYSICAL_SENSOR, BSEC_MAX_PROPERTY_BLOB_SIZE, BSEC_MAX_STATE_BLOB_SIZE,
     BSEC_MAX_WORKBUFFER_SIZE,
 };
-use std::borrow::Borrow;
-use std::convert::{From, TryFrom, TryInto};
-use std::fmt::Debug;
-use std::hash::Hash;
-use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use core::borrow::Borrow;
+use core::convert::{From, TryFrom, TryInto};
+use core::fmt::Debug;
+use core::hash::Hash;
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 
 #[cfg(feature = "docs-rs")]
 #[allow(non_camel_case_types)]
@@ -210,6 +228,11 @@ pub mod clock;
 pub mod error;
 
 static BSEC_IN_USE: AtomicBool = AtomicBool::new(false);
+
+/// Upper bound on the number of virtual sensor outputs BSEC can return in a
+/// single call, i.e. the number of [`OutputKind`] variants. Used to size the
+/// caller-provided output buffer for [`Bsec::process_last_measurement`].
+pub const MAX_VIRTUAL_SENSORS: usize = 13;
 
 /// Handle to encapsulates the *Bosch BSEC* library and related state.
 pub struct Bsec<S: BmeSensor, C: Clock, B: Borrow<C>> {
@@ -252,15 +275,26 @@ impl<S: BmeSensor, C: Clock, B: Borrow<C>> Bsec<S, C, B> {
     ///
     /// * `requests`: Configuration of virtual sensors and their sample
     ///   rates to subscribe to.
+    /// * `scratch`: Caller-provided scratch buffer used to pass the requests to
+    ///   the *Bosch BSEC* library. Must be at least `requests.len()` elements
+    ///   long.
+    /// * `required_inputs`: Caller-provided buffer that will be filled with the
+    ///   physical sensors and sampling rates required as input to the BSEC
+    ///   algorithm.
     ///
-    /// Returns a vector describing physical sensor and sampling rates required
-    /// as input to the BSEC algorithm.
-    pub fn update_subscription(
+    /// Returns the filled prefix of `required_inputs`.
+    pub fn update_subscription<'a>(
         &mut self,
         requests: &[SubscriptionRequest],
-    ) -> Result<Vec<RequiredInput>, Error<S::Error>> {
-        let bsec_requested_outputs: Vec<bsec_sensor_configuration_t> =
-            requests.iter().map(From::from).collect();
+        scratch: &mut [SubscriptionScratch],
+        required_inputs: &'a mut [RequiredInput; BSEC_MAX_PHYSICAL_SENSOR as usize],
+    ) -> Result<&'a [RequiredInput], Error<S::Error>> {
+        if scratch.len() < requests.len() {
+            return Err(Error::ArgumentListTooLong);
+        }
+        for (dst, src) in scratch.iter_mut().zip(requests.iter()) {
+            dst.0 = src.into();
+        }
         let mut required_sensor_settings = [bsec_sensor_configuration_t {
             sample_rate: 0.,
             sensor_id: 0,
@@ -268,7 +302,7 @@ impl<S: BmeSensor, C: Clock, B: Borrow<C>> Bsec<S, C, B> {
         let mut n_required_sensor_settings = BSEC_MAX_PHYSICAL_SENSOR as u8;
         unsafe {
             bsec_update_subscription(
-                bsec_requested_outputs.as_ptr(),
+                scratch.as_ptr() as *const bsec_sensor_configuration_t,
                 requests
                     .len()
                     .try_into()
@@ -292,11 +326,15 @@ impl<S: BmeSensor, C: Clock, B: Borrow<C>> Bsec<S, C, B> {
                 }
             }
         }
-        Ok(required_sensor_settings
-            .iter()
-            .take(n_required_sensor_settings as usize)
-            .map(RequiredInput::from)
-            .collect())
+        let n = n_required_sensor_settings as usize;
+        for (dst, src) in required_inputs
+            .iter_mut()
+            .zip(required_sensor_settings.iter())
+            .take(n)
+        {
+            *dst = RequiredInput::from(src);
+        }
+        Ok(&required_inputs[..n])
     }
 
     /// Returns the timestamp when the next measurement has to be triggered.
@@ -340,63 +378,78 @@ impl<S: BmeSensor, C: Clock, B: Borrow<C>> Bsec<S, C, B> {
     /// Call this method after the duration returned from a call to
     /// [`Self::start_next_measurement`] has passed.
     ///
-    /// Returns a vector of virtual sensor outputs calculated by the
-    /// *Bosch BSEC* library.
-    pub fn process_last_measurement(&mut self) -> nb::Result<Vec<Output>, Error<S::Error>> {
+    /// * `outputs`: Caller-provided buffer that will be filled with the virtual
+    ///   sensor outputs calculated by the *Bosch BSEC* library.
+    ///
+    /// Returns the filled prefix of `outputs`.
+    pub fn process_last_measurement<'a>(
+        &mut self,
+        outputs: &'a mut [Output; MAX_VIRTUAL_SENSORS],
+    ) -> nb::Result<&'a [Output], Error<S::Error>> {
         let time_stamp = self.clock.borrow().timestamp_ns();
-        let inputs: Vec<bsec_input_t> = self
+
+        let mut input_buf = [Input::default(); BSEC_MAX_PHYSICAL_SENSOR as usize];
+        let num_inputs = self
             .bme
-            .get_measurement()
-            .map_err(|e| e.map(Error::BmeSensorError))?
-            .iter()
-            .map(|o| bsec_input_t {
+            .get_measurement(&mut input_buf)
+            .map_err(|e| e.map(Error::BmeSensorError))?;
+        let mut bsec_inputs = [bsec_input_t {
+            time_stamp: 0,
+            signal: 0.,
+            signal_dimensions: 1,
+            sensor_id: 0,
+        }; BSEC_MAX_PHYSICAL_SENSOR as usize];
+        for (dst, src) in bsec_inputs.iter_mut().zip(input_buf.iter()).take(num_inputs) {
+            *dst = bsec_input_t {
                 time_stamp,
-                signal: o.signal,
+                signal: src.signal,
                 signal_dimensions: 1,
-                sensor_id: o.sensor.into(),
-            })
-            .collect();
-        let mut outputs = vec![
-            bsec_output_t {
-                time_stamp: 0,
-                signal: 0.,
-                signal_dimensions: 1,
-                sensor_id: 0,
-                accuracy: 0,
+                sensor_id: src.sensor.into(),
             };
-            (self.subscribed | self.ulp_plus_queue).count_ones() as usize
-        ];
-        let mut num_outputs: u8 = outputs
-            .len()
+        }
+
+        let num_subscribed = (self.subscribed | self.ulp_plus_queue).count_ones() as usize;
+        let mut bsec_outputs = [bsec_output_t {
+            time_stamp: 0,
+            signal: 0.,
+            signal_dimensions: 1,
+            sensor_id: 0,
+            accuracy: 0,
+        }; MAX_VIRTUAL_SENSORS];
+        let mut num_outputs: u8 = num_subscribed
             .try_into()
             .or(Err(Error::ArgumentListTooLong))?;
         self.ulp_plus_queue = 0;
         unsafe {
             bsec_do_steps(
-                inputs.as_ptr(),
-                inputs
-                    .len()
-                    .try_into()
-                    .or(Err(Error::ArgumentListTooLong))?,
-                outputs.as_mut_ptr(),
+                bsec_inputs.as_ptr(),
+                num_inputs.try_into().or(Err(Error::ArgumentListTooLong))?,
+                bsec_outputs.as_mut_ptr(),
                 &mut num_outputs,
             )
             .into_result()
             .map_err(Error::BsecError)?;
         }
 
-        let signals: Result<Vec<Output>, Error<S::Error>> = outputs
-            .iter()
-            .take(num_outputs.into())
-            .map(|x| Output::try_from(x).map_err(Error::<S::Error>::from))
-            .collect();
-        Ok(signals?)
+        let num_outputs = num_outputs as usize;
+        for (dst, src) in outputs.iter_mut().zip(bsec_outputs.iter()).take(num_outputs) {
+            *dst = Output::try_from(src).map_err(Error::<S::Error>::from)?;
+        }
+        Ok(&outputs[..num_outputs])
     }
 
     /// Get the current raw *Bosch BSEC* state, e.g. to persist it before
     /// shutdown.
-    pub fn get_state(&self) -> Result<Vec<u8>, Error<S::Error>> {
-        let mut state = [0u8; BSEC_MAX_STATE_BLOB_SIZE as usize];
+    ///
+    /// * `state`: Caller-provided buffer that will be filled with the state
+    ///   blob. Use a buffer of [`libalgobsec_sys::BSEC_MAX_STATE_BLOB_SIZE`]
+    ///   bytes.
+    ///
+    /// Returns the filled prefix of `state`.
+    pub fn get_state<'a>(
+        &self,
+        state: &'a mut [u8; BSEC_MAX_STATE_BLOB_SIZE as usize],
+    ) -> Result<&'a [u8], Error<S::Error>> {
         let mut work_buffer = [0u8; BSEC_MAX_WORKBUFFER_SIZE as usize];
         let mut state_length = BSEC_MAX_STATE_BLOB_SIZE;
         unsafe {
@@ -410,7 +463,7 @@ impl<S: BmeSensor, C: Clock, B: Borrow<C>> Bsec<S, C, B> {
             )
             .into_result()?;
         }
-        Ok(state[..state_length as usize].into())
+        Ok(&state[..state_length as usize])
     }
 
     /// Set the raw *Bosch BSEC* state, e.g. to restore persisted state after
@@ -430,8 +483,16 @@ impl<S: BmeSensor, C: Clock, B: Borrow<C>> Bsec<S, C, B> {
     }
 
     /// Get the current (raw) *Bosch BSEC* configuration.
-    pub fn get_configuration(&self) -> Result<Vec<u8>, Error<S::Error>> {
-        let mut serialized_settings = [0u8; BSEC_MAX_PROPERTY_BLOB_SIZE as usize];
+    ///
+    /// * `serialized_settings`: Caller-provided buffer that will be filled with
+    ///   the configuration blob. Use a buffer of
+    ///   [`libalgobsec_sys::BSEC_MAX_PROPERTY_BLOB_SIZE`] bytes.
+    ///
+    /// Returns the filled prefix of `serialized_settings`.
+    pub fn get_configuration<'a>(
+        &self,
+        serialized_settings: &'a mut [u8; BSEC_MAX_PROPERTY_BLOB_SIZE as usize],
+    ) -> Result<&'a [u8], Error<S::Error>> {
         let mut serialized_settings_length = 0u32;
         let mut work_buffer = [0u8; BSEC_MAX_WORKBUFFER_SIZE as usize];
         unsafe {
@@ -445,7 +506,7 @@ impl<S: BmeSensor, C: Clock, B: Borrow<C>> Bsec<S, C, B> {
             )
             .into_result()?;
         }
-        Ok(serialized_settings[..serialized_settings_length as usize].into())
+        Ok(&serialized_settings[..serialized_settings_length as usize])
     }
 
     /// Set the (raw) *Bosch BSEC* configuration.
@@ -506,7 +567,7 @@ pub fn get_version() -> Result<(u8, u8, u8, u8), BsecError> {
 }
 
 /// Encapsulates data read from a BME physical sensor.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Input {
     /// The sensor value read.
     pub signal: f32,
@@ -516,7 +577,7 @@ pub struct Input {
 }
 
 /// Single virtual sensor output of the BSEC algorithm.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Output {
     /// Timestamp (nanoseconds) of the measurement.
     ///
@@ -546,8 +607,9 @@ impl TryFrom<&bsec_output_t> for Output {
 }
 
 /// Sensor accuracy level.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Accuracy {
+    #[default]
     Unreliable = 0,
     LowAccuracy = 1,
     MediumAccuracy = 2,
@@ -586,8 +648,34 @@ impl From<&SubscriptionRequest> for bsec_sensor_configuration_t {
     }
 }
 
+/// Opaque scratch buffer element for [`Bsec::update_subscription`].
+///
+/// `update_subscription` needs a scratch buffer to hand the requested outputs
+/// to the *Bosch BSEC* library. Allocate one on the stack, e.g.
+/// `let mut scratch = [SubscriptionScratch::default(); N];` where `N` is at
+/// least the number of requests you pass, and hand it to the method.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct SubscriptionScratch(bsec_sensor_configuration_t);
+
+impl Default for SubscriptionScratch {
+    fn default() -> Self {
+        #[cfg(not(feature = "docs-rs"))]
+        {
+            Self(bsec_sensor_configuration_t {
+                sample_rate: 0.,
+                sensor_id: 0,
+            })
+        }
+        #[cfg(feature = "docs-rs")]
+        {
+            Self(bsec_sensor_configuration_t {})
+        }
+    }
+}
+
 /// Describes a physical BME sensor that needs to be sampled.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RequiredInput {
     /// Sample rate
     pub sample_rate: f32,
@@ -642,13 +730,14 @@ impl From<SampleRate> for f64 {
 }
 
 /// Identifies a physical BME sensor.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum InputKind {
     /// Pressure sensor.
     Pressure,
     /// Humidity sensor.
     Humidity,
     /// Temperature sensor.
+    #[default]
     Temperature,
     /// Gas resistance sensor.
     GasResistor,
@@ -708,8 +797,9 @@ impl From<InputKind> for u8 {
 /// *Bosch BSEC* virtual sensor output.
 ///
 /// See *Bosch BSEC* documentation.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum OutputKind {
+    #[default]
     Iaq = 0x0001,
     StaticIaq = 0x0002,
     Co2Equivalent = 0x0004,
@@ -807,7 +897,6 @@ pub mod tests {
     use crate::bme::test_support::FakeBmeSensor;
     use crate::clock::test_support::FakeClock;
     use serial_test::serial;
-    use std::collections::HashMap;
 
     #[test]
     #[serial]
@@ -823,7 +912,7 @@ pub mod tests {
     #[serial]
     fn basic_bsec_operation_smoke_test() {
         let clock = FakeClock::default();
-        let sensor = FakeBmeSensor::new(Ok(vec![
+        let sensor = FakeBmeSensor::new(Ok(&[
             Input {
                 sensor: InputKind::Temperature,
                 signal: 22.,
@@ -842,39 +931,48 @@ pub mod tests {
             },
         ]));
         let mut bsec: Bsec<_, FakeClock, _> = Bsec::init(sensor, &clock).unwrap();
-        bsec.update_subscription(&[
-            SubscriptionRequest {
-                sample_rate: SampleRate::Lp,
-                sensor: OutputKind::RawTemperature,
-            },
-            SubscriptionRequest {
-                sample_rate: SampleRate::Lp,
-                sensor: OutputKind::RawHumidity,
-            },
-            SubscriptionRequest {
-                sample_rate: SampleRate::Lp,
-                sensor: OutputKind::RawPressure,
-            },
-            SubscriptionRequest {
-                sample_rate: SampleRate::Lp,
-                sensor: OutputKind::RawGas,
-            },
-        ])
+        let mut scratch = [SubscriptionScratch::default(); 4];
+        let mut required = [RequiredInput::default(); BSEC_MAX_PHYSICAL_SENSOR as usize];
+        bsec.update_subscription(
+            &[
+                SubscriptionRequest {
+                    sample_rate: SampleRate::Lp,
+                    sensor: OutputKind::RawTemperature,
+                },
+                SubscriptionRequest {
+                    sample_rate: SampleRate::Lp,
+                    sensor: OutputKind::RawHumidity,
+                },
+                SubscriptionRequest {
+                    sample_rate: SampleRate::Lp,
+                    sensor: OutputKind::RawPressure,
+                },
+                SubscriptionRequest {
+                    sample_rate: SampleRate::Lp,
+                    sensor: OutputKind::RawGas,
+                },
+            ],
+            &mut scratch,
+            &mut required,
+        )
         .unwrap();
 
         clock.advance_by(bsec.start_next_measurement().unwrap());
-        let outputs = bsec.process_last_measurement().unwrap();
+        let mut output_buf = [Output::default(); MAX_VIRTUAL_SENSORS];
+        let outputs = bsec.process_last_measurement(&mut output_buf).unwrap();
         assert!(bsec.next_measurement() >= 3_000_000_000);
 
-        let signals: HashMap<OutputKind, &Output> = outputs.iter().map(|s| (s.sensor, s)).collect();
-        assert!(
-            (signals.get(&OutputKind::RawTemperature).unwrap().signal - 22.).abs() < f64::EPSILON
-        );
-        assert!((signals.get(&OutputKind::RawHumidity).unwrap().signal - 40.).abs() < f64::EPSILON);
-        assert!(
-            (signals.get(&OutputKind::RawPressure).unwrap().signal - 1000.).abs() < f64::EPSILON
-        );
-        assert!((signals.get(&OutputKind::RawGas).unwrap().signal - 6000.).abs() < f64::EPSILON);
+        let signal_of = |kind: OutputKind| {
+            outputs
+                .iter()
+                .find(|o| o.sensor == kind)
+                .unwrap_or_else(|| panic!("missing output {:?}", kind))
+                .signal
+        };
+        assert!((signal_of(OutputKind::RawTemperature) - 22.).abs() < f64::EPSILON);
+        assert!((signal_of(OutputKind::RawHumidity) - 40.).abs() < f64::EPSILON);
+        assert!((signal_of(OutputKind::RawPressure) - 1000.).abs() < f64::EPSILON);
+        assert!((signal_of(OutputKind::RawGas) - 6000.).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -883,8 +981,10 @@ pub mod tests {
         let clock = FakeClock::default();
         let sensor = FakeBmeSensor::default();
         let mut bsec: Bsec<_, FakeClock, _> = Bsec::init(sensor, &clock).unwrap();
-        let state = bsec.get_state().unwrap();
-        bsec.set_state(&state).unwrap();
+        let mut state_buf = [0u8; BSEC_MAX_STATE_BLOB_SIZE as usize];
+        let state = bsec.get_state(&mut state_buf).unwrap();
+        let len = state.len();
+        bsec.set_state(&state_buf[..len]).unwrap();
     }
 
     #[test]
@@ -893,8 +993,10 @@ pub mod tests {
         let clock = FakeClock::default();
         let sensor = FakeBmeSensor::default();
         let mut bsec: Bsec<_, FakeClock, _> = Bsec::init(sensor, &clock).unwrap();
-        let config = bsec.get_configuration().unwrap();
-        bsec.set_configuration(&config).unwrap();
+        let mut config_buf = [0u8; BSEC_MAX_PROPERTY_BLOB_SIZE as usize];
+        let config = bsec.get_configuration(&mut config_buf).unwrap();
+        let len = config.len();
+        bsec.set_configuration(&config_buf[..len]).unwrap();
     }
 
     #[test]
