@@ -4,6 +4,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+* `no_std` support. The crate no longer requires the Rust standard library.
+  Disable default features (`default-features = false`) to build it as
+  `no_std`. The crate is **allocation-free** and requires no global allocator;
+  all buffers are provided by the caller or live on the stack.
+
+### Changed
+
+* Added a `std` feature (enabled by default) gating the
+  `clock::TimePassed` clock, which relies on `std::time::Instant`. The
+  `use-bme680` feature now implies `std`.
+* BREAKING: the crate no longer uses `alloc`. Methods that previously returned
+  a `Vec` now take a caller-provided buffer and return the filled sub-slice:
+    * `Bsec::update_subscription` takes a `&mut [SubscriptionScratch]` scratch
+      buffer and a `&mut [RequiredInput; BSEC_MAX_PHYSICAL_SENSOR]` output
+      buffer.
+    * `Bsec::process_last_measurement` takes a
+      `&mut [Output; MAX_VIRTUAL_SENSORS]` output buffer.
+    * `Bsec::get_state` and `Bsec::get_configuration` take a `&mut [u8; N]`
+      buffer (`N` = `BSEC_MAX_STATE_BLOB_SIZE` / `BSEC_MAX_PROPERTY_BLOB_SIZE`).
+* BREAKING: `BmeSensor::get_measurement` now writes into a caller-provided
+  `&mut [Input]` buffer and returns the number of inputs written, instead of
+  returning a `Vec<Input>`.
+* Added the `MAX_VIRTUAL_SENSORS` constant and the `SubscriptionScratch` type.
+
+
 ## [0.6.0] - 2024-10-19
 
 ### Changed

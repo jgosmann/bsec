@@ -2,7 +2,7 @@
 
 #[cfg(not(feature = "docs-rs"))]
 use libalgobsec_sys::{bsec_library_return_t, bsec_virtual_sensor_t};
-use std::fmt::{self, Debug, Display, Formatter};
+use core::fmt::{self, Debug, Display, Formatter};
 
 #[cfg(feature = "docs-rs")]
 #[allow(non_camel_case_types)]
@@ -52,7 +52,7 @@ impl<E: Debug> Display for Error<E> {
     }
 }
 
-impl<E: Debug> std::error::Error for Error<E> {}
+impl<E: Debug> core::error::Error for Error<E> {}
 
 impl<E: Debug> From<BsecError> for Error<E> {
     fn from(bsec_error: BsecError) -> Self {
@@ -99,7 +99,7 @@ impl Display for ConversionError {
     }
 }
 
-impl std::error::Error for ConversionError {}
+impl core::error::Error for ConversionError {}
 
 /// Error reported by the Bosch BSEC library.
 ///
@@ -147,7 +147,7 @@ impl Display for BsecError {
     }
 }
 
-impl std::error::Error for BsecError {}
+impl core::error::Error for BsecError {}
 
 impl From<bsec_library_return_t> for BsecError {
     fn from(return_code: bsec_library_return_t) -> Self {

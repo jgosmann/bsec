@@ -3,7 +3,7 @@
 use super::Input;
 #[cfg(not(feature = "docs-rs"))]
 use libalgobsec_sys::bsec_bme_settings_t;
-use std::{fmt::Debug, time::Duration};
+use core::{fmt::Debug, time::Duration};
 
 #[cfg(feature = "docs-rs")]
 #[allow(non_camel_case_types)]
@@ -70,9 +70,9 @@ struct bsec_bme_settings_t {}
 ///         Ok(profile_duration)
 ///     }
 ///
-///     fn get_measurement(&mut self) -> nb::Result<Vec<Input>, Self::Error> {
+///     fn get_measurement(&mut self, outputs: &mut [Input]) -> nb::Result<usize, Self::Error> {
 ///         let (data, _state) = self.bme680.get_sensor_data(&mut self.delay)?;
-///         Ok(vec![
+///         let measurements = [
 ///             Input {
 ///                 sensor: InputKind::Temperature,
 ///                 signal: data.temperature_celsius(),
@@ -89,7 +89,9 @@ struct bsec_bme_settings_t {}
 ///                 sensor: InputKind::GasResistor,
 ///                 signal: data.gas_resistance_ohm() as f32,
 ///             },
-///         ])
+///         ];
+///         outputs[..measurements.len()].copy_from_slice(&measurements);
+///         Ok(measurements.len())
 ///     }
 /// }
 /// ```
@@ -108,13 +110,14 @@ pub trait BmeSensor {
 
     /// Read a finished sensor measurement.
     ///
-    /// Returns the sensor measurements as a vector with an item for each
-    /// physical sensor read.
+    /// Write the sensor measurements into `outputs`, one item per physical
+    /// sensor read, and return the number of items written. `outputs` is sized
+    /// to hold at least [`libalgobsec_sys::BSEC_MAX_PHYSICAL_SENSOR`] entries.
     ///
     /// To compensate for heat sources near the sensor, add an additional output
-    /// to the vector, using the sensor type [`super::InputKind::HeatSource`]
-    /// and the desired correction in degrees Celsius.
-    fn get_measurement(&mut self) -> nb::Result<Vec<Input>, Self::Error>;
+    /// using the sensor type [`super::InputKind::HeatSource`] and the desired
+    /// correction in degrees Celsius.
+    fn get_measurement(&mut self, outputs: &mut [Input]) -> nb::Result<usize, Self::Error>;
 }
 
 /// Handle to a struct with settings for the BME sensor.

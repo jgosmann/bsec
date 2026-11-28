@@ -24,9 +24,11 @@ embedded-hal = "1"
 serial_test = "1.0.0"
 
 [features]
+default = ["std"]
+std = []
 docs-rs = []
 test-support = []
-use-bme680 = ["bme680", "embedded-hal"]
+use-bme680 = ["std", "bme680", "embedded-hal"]
 
 [package.metadata.docs.rs]
 features = ["docs-rs", "test-support", "use-bme680"]
